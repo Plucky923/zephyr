@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <limits.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/disk.h>
 #include <zephyr/drivers/virtio.h>
@@ -113,6 +114,7 @@ struct virtio_blk_data {
 	bool read_only;
 	bool flush;
 	uint8_t status;
+	uint32_t used_len;
 	struct virtio_blk_req_hdr req_hdr;
 };
 
@@ -133,7 +135,7 @@ static void virtio_blk_complete(void *priv, uint32_t used_len)
 {
 	struct virtio_blk_data *data = priv;
 
-	ARG_UNUSED(used_len);
+	data->used_len = used_len;
 
 	k_sem_give(&data->sem);
 }
@@ -146,9 +148,9 @@ static void virtio_blk_complete(void *priv, uint32_t used_len)
 static inline bool virtio_blk_sector_range_valid(struct virtio_blk_data *data, uint32_t start,
 						 uint32_t count)
 {
-	uint64_t end = ((uint64_t)start + count) * data->sectors_per_block;
+	uint64_t total_blocks = data->capacity / data->sectors_per_block;
 
-	return end <= data->capacity;
+	return ((uint64_t)start + (uint64_t)count) <= total_blocks;
 }
 
 static int virtio_blk_negotiate_feature(const struct device *vdev, int bit, bool *negotiated)
@@ -184,26 +186,44 @@ static int virtio_blk_submit(struct virtio_blk_data *data, uint32_t type, uint64
 {
 	struct virtq *vq = &data->vq;
 	struct virtq_buf bufs[VIRTIO_BLK_MAX_DATA_SEGS + 2];
+	uint64_t expected_used_len = sizeof(data->status);
+	uint64_t readable_bytes = sizeof(data->req_hdr);
 	uint16_t dev_readable_count;
-	uint16_t bufs_count = 0;
-	uint8_t status;
+	uint16_t bufs_count = 0U;
 	int ret;
 
-	if (vq == NULL) {
+	if (k_is_in_isr()) {
+		return -EWOULDBLOCK;
+	}
+
+	if (vq->num < 3U) {
 		return -ENODEV;
+	}
+
+	for (uint16_t i = 0U; i < n_segs; i++) {
+		if (is_write) {
+			readable_bytes += data_segs[i].len;
+		} else {
+			expected_used_len += data_segs[i].len;
+		}
+	}
+
+	if (readable_bytes > UINT32_MAX || expected_used_len > UINT32_MAX) {
+		return -EINVAL;
 	}
 
 	k_mutex_lock(&data->lock, K_FOREVER);
 	data->req_hdr.type = sys_cpu_to_le32(type);
-	data->req_hdr.reserved = 0;
+	data->req_hdr.reserved = 0U;
 	data->req_hdr.sector = sys_cpu_to_le64(sector);
-	data->status = 0xff;
+	data->status = 0xffU;
+	data->used_len = 0U;
 
 	bufs[bufs_count].addr = &data->req_hdr;
 	bufs[bufs_count].len = sizeof(data->req_hdr);
 	bufs_count++;
 
-	for (uint16_t i = 0; i < n_segs; i++) {
+	for (uint16_t i = 0U; i < n_segs; i++) {
 		bufs[bufs_count++] = data_segs[i];
 	}
 
@@ -228,12 +248,28 @@ static int virtio_blk_submit(struct virtio_blk_data *data, uint32_t type, uint64
 	virtio_notify_virtqueue(data->vdev, VIRTIO_BLK_QUEUE_IDX);
 	k_sem_take(&data->sem, K_FOREVER);
 
+	uint32_t used_len = data->used_len;
+
+	if (used_len < sizeof(data->status)) {
+		k_mutex_unlock(&data->lock);
+		LOG_ERR("short response (%u bytes)", used_len);
+		return -EIO;
+	}
+
 	if (data->status != VIRTIO_BLK_S_OK) {
-		status = data->status;
+		uint8_t status = data->status;
+
 		k_mutex_unlock(&data->lock);
 		LOG_ERR("request failed, status=%u", status);
 
 		return (status == VIRTIO_BLK_S_UNSUPP) ? -ENOTSUP : -EIO;
+	}
+
+	if (!is_write && (uint64_t)used_len < expected_used_len) {
+		k_mutex_unlock(&data->lock);
+		LOG_ERR("short read response (%u < %llu)", used_len,
+			(unsigned long long)expected_used_len);
+		return -EIO;
 	}
 
 	k_mutex_unlock(&data->lock);
@@ -344,7 +380,8 @@ static void virtio_blk_commit_chunk(struct virtq_buf *segs, uint16_t *n_segs,
 				    size_t chunk_len)
 {
 	/* Coalesce with the previous segment when the new chunk is contiguous. */
-	if (*n_segs > 0 && chunk_phys == *prev_end_phys) {
+	if (*n_segs > 0 && chunk_phys == *prev_end_phys &&
+	    chunk_len <= (size_t)UINT32_MAX - (size_t)segs[*n_segs - 1].len) {
 		segs[*n_segs - 1].len += (uint32_t)chunk_len;
 	} else {
 		segs[*n_segs].addr = k_mem_virt_addr(chunk_phys);
@@ -359,6 +396,10 @@ static void virtio_blk_commit_chunk(struct virtq_buf *segs, uint16_t *n_segs,
 static int virtio_blk_build_segs(const uint8_t *buf, uint32_t sector_size, uint32_t num_sector,
 				 struct virtq_buf *segs, uint16_t max_segs, uint16_t *n_out)
 {
+	const uint64_t max_data_bytes =
+		(uint64_t)UINT32_MAX - (uint64_t)sizeof(struct virtio_blk_req_hdr);
+	uint32_t max_sectors = MIN(num_sector, (uint32_t)INT_MAX);
+	uint64_t total_bytes = 0U;
 	struct virtio_blk_chunk chunks[2];
 	uintptr_t prev_end_phys = 0;
 	uintptr_t cached_page = 0;
@@ -368,13 +409,26 @@ static int virtio_blk_build_segs(const uint8_t *buf, uint32_t sector_size, uint3
 	int nchunks;
 	int new_segs;
 
+	if (max_segs == 0U) {
+		return -EINVAL;
+	}
+
 	/*
 	 * Walk the caller buffer sector by sector, translate each page to its
 	 * physical address, and coalesce physically adjacent chunks into segments.
 	 * Stop on a sector boundary when the descriptor budget is exhausted so the
 	 * caller can submit what we have built and continue with a new request.
 	 */
-	for (uint32_t sector_idx = 0; sector_idx < num_sector; sector_idx++) {
+	for (uint32_t sector_idx = 0; sector_idx < max_sectors; sector_idx++) {
+		if (total_bytes + sector_size > max_data_bytes ||
+		    total_bytes + sector_size > UINTPTR_MAX - POINTER_TO_UINT(buf)) {
+			if (sector_idx == 0U) {
+				return -EINVAL;
+			}
+			*n_out = n_segs;
+			return (int)sector_idx;
+		}
+
 		nchunks = virtio_blk_sector_to_chunks(buf, sector_size, sector_idx, chunks,
 						      &cached_page, &cached_phys, &have_cache);
 		if (nchunks < 0) {
@@ -386,7 +440,8 @@ static int virtio_blk_build_segs(const uint8_t *buf, uint32_t sector_size, uint3
 		 * consume after coalescing with the previous segment (if any).
 		 */
 		new_segs = nchunks;
-		if (n_segs > 0 && chunks[0].phys == prev_end_phys) {
+		if (n_segs > 0 && chunks[0].phys == prev_end_phys &&
+		    chunks[0].len <= (size_t)UINT32_MAX - (size_t)segs[n_segs - 1].len) {
 			new_segs -= 1;
 		}
 
@@ -404,10 +459,11 @@ static int virtio_blk_build_segs(const uint8_t *buf, uint32_t sector_size, uint3
 			virtio_blk_commit_chunk(segs, &n_segs, &prev_end_phys, chunks[c].phys,
 						chunks[c].len);
 		}
+		total_bytes += sector_size;
 	}
 
 	*n_out = n_segs;
-	return (int)num_sector;
+	return (int)max_sectors;
 }
 
 static int virtio_blk_transfer_mmu(struct virtio_blk_data *data, uint32_t type,
@@ -440,7 +496,8 @@ static int virtio_blk_transfer_mmu(struct virtio_blk_data *data, uint32_t type,
 		}
 
 		ret = virtio_blk_submit(data, type,
-					(uint64_t)(start_sector + done) * data->sectors_per_block,
+					((uint64_t)start_sector + (uint64_t)done) *
+						data->sectors_per_block,
 					segs, n_segs, is_write);
 		if (ret != 0) {
 			return ret;
@@ -471,15 +528,35 @@ static int virtio_blk_transfer(struct virtio_blk_data *data, uint32_t type, uint
 #if defined(CONFIG_MMU)
 	return virtio_blk_transfer_mmu(data, type, start_sector, buf, num_sector, is_write);
 #else
-	struct virtq_buf seg;
 	uint32_t sector_size = data->sector_size;
+	uint32_t max_sectors_per_req = (uint32_t)(((uint64_t)UINT32_MAX -
+						   (uint64_t)sizeof(struct virtio_blk_req_hdr)) /
+						  sector_size);
+	uint32_t done = 0U;
+
+	if (max_sectors_per_req == 0U) {
+		return -EINVAL;
+	}
 
 	/* Without an MMU every buffer is identity-mapped and contiguous. */
-	seg.addr = (void *)buf;
-	seg.len = (uint32_t)((size_t)num_sector * sector_size);
+	while (done < num_sector) {
+		uint32_t chunk = MIN(num_sector - done, max_sectors_per_req);
+		struct virtq_buf seg = {
+			.addr = (void *)(uintptr_t)(buf + (size_t)done * sector_size),
+			.len = chunk * sector_size,
+		};
+		int ret = virtio_blk_submit(data, type,
+					    ((uint64_t)start_sector + (uint64_t)done) *
+						    data->sectors_per_block,
+					    &seg, 1U, is_write);
 
-	return virtio_blk_submit(data, type, (uint64_t)start_sector * data->sectors_per_block, &seg,
-				 1, is_write);
+		if (ret != 0) {
+			return ret;
+		}
+		done += chunk;
+	}
+
+	return 0;
 #endif
 }
 
@@ -590,8 +667,9 @@ static int virtio_blk_dev_init(const struct device *dev)
 			sys_get_le32(dev_cfg_bytes + offsetof(struct virtio_blk_config, blk_size));
 	}
 
-	if (sector_size < VIRTIO_BLK_SECTOR_SIZE || (sector_size % VIRTIO_BLK_SECTOR_SIZE) != 0U) {
-		LOG_ERR("unsupported block size %u (must be a multiple of 512)", sector_size);
+	if (sector_size < VIRTIO_BLK_SECTOR_SIZE || (sector_size % VIRTIO_BLK_SECTOR_SIZE) != 0U ||
+	    sector_size > MB(1)) {
+		LOG_ERR("unsupported block size %u", sector_size);
 		return -ENOTSUP;
 	}
 
